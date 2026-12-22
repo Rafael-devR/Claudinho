@@ -7,373 +7,425 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context as AndroidContext
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.PixelFormat
 import android.os.Build
-import android.os.Bundle
-import android.os.Handler
 import android.os.IBinder
-import android.os.Looper
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
+import android.provider.Settings as SystemSettings
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.FrameLayout
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
+import androidx.compose.animation.core.AnimationState
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.animateTo
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.AndroidUiDispatcher
 import androidx.compose.ui.platform.ComposeView
-import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-class OverlayService : Service() {
+/** Mantém vivos o mascote flutuante, o balão e o agente. Cada um liga e desliga sozinho. */
+class OverlayService : Service(), Host {
     private lateinit var wm: WindowManager
-    private lateinit var store: Store
     private val owner = OverlayOwner()
-    private val main = Handler(Looper.getMainLooper())
-    private val card = CardState()
+    private val scope = CoroutineScope(SupervisorJob() + AndroidUiDispatcher.Main)
+    private val soul get() = Core.soul
+    private val settings get() = Core.settings
+    private val mascot by lazy { MascotState(Core.gestures) }
 
+    /** O desenho não recebe toques; quem recebe é uma janela invisível só do tamanho do corpo. */
+    private var figure: View? = null
+    private var touch: View? = null
     private var bubble: View? = null
     private var panel: View? = null
-    private var recognizer: SpeechRecognizer? = null
-    private var docked by mutableStateOf(false)
-    private var dockedLeft by mutableStateOf(false)
-    private var turn = 0
-    private var userHidden = false
+    private val cardVisible = MutableTransitionState(false)
+    private var showing by mutableStateOf(false)
+    private var tucked = false
+    private var glide: Job? = null
+    private var closing: Job? = null
+    private var x = 0f
+    private var y = 0f
+    var hidden = false; private set
 
-    private val sleep = Runnable { if (card.mood == Mood.IDLE) card.mood = Mood.SLEEPING }
-    private val removePanel = Runnable {
-        panel?.let { wm.removeView(it) }
-        panel = null
-        card.said = ""; card.reply = ""
-        bubble?.visibility = if (userHidden) View.GONE else View.VISIBLE
-        settle()
-    }
-
-    private fun dp(v: Int) = (v * resources.displayMetrics.density).roundToInt()
+    private fun dp(v: Number) = v.toFloat() * resources.displayMetrics.density
+    private val side get() = dp(settings.mascotSize)
+    private val bodySide get() = side * BODY
+    private val bounds get() = wm.currentWindowMetrics.bounds
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         wm = getSystemService(WindowManager::class.java)
-        store = Store(this)
-        if (!startNotification() || !android.provider.Settings.canDrawOverlays(this)) { stopSelf(); return }
+        if (!startNotification() || !SystemSettings.canDrawOverlays(this)) { stopSelf(); return }
         instance = this
-        showBubble()
-        settle()
+        soul.wake()
+        scope.launch { snapshotFlow { settings.mascotOn }.collectLatest { if (it) showMascot() else removeMascot() } }
+        scope.launch { snapshotFlow { settings.agentOn }.collectLatest { if (it) Core.agent.watch() } }
+        scope.launch { snapshotFlow { settings.followCode }.collectLatest { if (it) Core.agent.followCode() } }
+        scope.launch { snapshotFlow { settings.mascotSize to settings.restAlpha }.collectLatest { place() } }
+        scope.launch { snapshotFlow { soul.mood }.collectLatest { fade(it) } }
+        scope.launch { snapshotFlow { soul.speech }.collectLatest(::showSpeech) }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == STOP) stopSelf()
-        return START_NOT_STICKY
+        if (intent?.action == STOP) {
+            settings.mascotOn = false; settings.agentOn = false
+            stopSelf()
+        } else if (instance != null) {
+            startNotification() // inclui o microfone, se a permissão acabou de ser dada
+            if (hidden && intent?.action == SHOW) toggleHidden()
+        }
+        return START_STICKY
     }
+
+    // ---- notificação ----
 
     private fun startNotification(): Boolean {
         val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(NotificationChannel("claudinho", "Claudinho", NotificationManager.IMPORTANCE_MIN))
+        nm.createNotificationChannel(NotificationChannel("claudinho", "Claudinho ligado", NotificationManager.IMPORTANCE_MIN))
+        nm.createNotificationChannel(NotificationChannel("dicas", "Dicas do agente", NotificationManager.IMPORTANCE_DEFAULT))
         val stop = PendingIntent.getService(this, 0, Intent(this, OverlayService::class.java).setAction(STOP), PendingIntent.FLAG_IMMUTABLE)
         val n = Notification.Builder(this, "claudinho")
             .setSmallIcon(R.drawable.ic_claudinho)
-            .setContentTitle("Claudinho está aqui")
-            .addAction(Notification.Action.Builder(null, "Desligar", stop).build())
+            .setContentTitle(if (settings.agentOn) "O agente está acompanhando sua tela" else "Claudinho está aqui")
+            .setContentIntent(openApp(Place.AGENT))
+            .addAction(Notification.Action.Builder(null, "Desligar tudo", stop).build())
             .build()
-        var type = 0
-        if (Build.VERSION.SDK_INT >= 34) type = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-            type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-        }
-        return runCatching { startForeground(1, n, type) }.isSuccess
+        val base = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0
+        val mic = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        // Iniciado em segundo plano, o Android recusa o microfone; então liga sem ele.
+        return (mic && runCatching { startForeground(1, n, base or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) }.isSuccess) ||
+            runCatching { startForeground(1, n, base) }.isSuccess
     }
+
+    private fun openApp(place: Place) = PendingIntent.getActivity(this, place.ordinal,
+        Intent(this, MainActivity::class.java).putExtra(MainActivity.PLACE, place.name), PendingIntent.FLAG_IMMUTABLE)
+
+    private fun notifyTip(text: String) {
+        getSystemService(NotificationManager::class.java).notify(2, Notification.Builder(this, "dicas")
+            .setSmallIcon(R.drawable.ic_claudinho).setContentTitle("Claudinho").setContentText(text)
+            .setStyle(Notification.BigTextStyle().bigText(text)).setAutoCancel(true).setContentIntent(openApp(Place.AGENT)).build())
+    }
+
+    // ---- janelas ----
 
     private fun params(w: Int, h: Int, flags: Int) = WindowManager.LayoutParams(
         w, h, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, flags, PixelFormat.TRANSLUCENT,
-    )
+    ).apply { gravity = Gravity.TOP or Gravity.START }
 
-    // ---- bolinha ----
+    private fun compose(content: @Composable () -> Unit) = ComposeView(this).apply { setContent { ClaudinhoTheme(content) } }
+
+    private fun frame(onBack: (() -> Unit)?, content: View) = object : FrameLayout(this) {
+        override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+            if (onBack == null || event.keyCode != KeyEvent.KEYCODE_BACK) return super.dispatchKeyEvent(event)
+            if (event.action == KeyEvent.ACTION_UP) onBack()
+            return true
+        }
+    }.apply { addView(content); owner.attach(this) }
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun showBubble() {
-        val content = ComposeView(this).apply {
-            setContent {
-                Box(Modifier.fillMaxSize()) {
-                    if (docked) {
-                        // Só um olhinho espiando na borda.
-                        val shape = if (dockedLeft) RoundedCornerShape(0.dp, 12.dp, 12.dp, 0.dp) else RoundedCornerShape(12.dp, 0.dp, 0.dp, 12.dp)
-                        Box(Modifier.fillMaxSize().background(Color(0xFF0B0B0B), shape), Alignment.Center) {
-                            Box(Modifier.size(7.dp, 11.dp).background(Color.White))
-                        }
-                    } else {
-                        Box(Modifier.fillMaxSize().background(Color(0xFF0B0B0B), RoundedCornerShape(16.dp)).padding(8.dp)) {
-                            Face(card.mood, Modifier.fillMaxSize())
-                        }
-                    }
-                }
-            }
+    private fun showMascot() {
+        if (figure != null) return
+        val free = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+        x = bounds.width() - bodySide - dp(8)
+        y = bounds.height() * 0.62f
+        val draw = frame(null, compose { Mascot(mascot, soul.mood, settings.look, Modifier.fillMaxSize(), showing) })
+        val hand = View(this).apply {
+            contentDescription = "Claudinho"
+            setOnTouchListener(Grab())
+            setOnClickListener { tap() } // leitor de tela
         }
-        val view = object : FrameLayout(this) {
-            override fun onInterceptTouchEvent(ev: MotionEvent) = true
-        }
-        view.addView(content)
-        view.contentDescription = "Claudinho"
-        owner.attach(view)
-        val lp = params(dp(80), dp(68), WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
-        lp.gravity = Gravity.TOP or Gravity.START
-        lp.x = resources.displayMetrics.widthPixels - dp(92)
-        lp.y = (resources.displayMetrics.heightPixels * 0.65f).toInt()
-
-        val slop = ViewConfiguration.get(this).scaledTouchSlop
-        var downX = 0f; var downY = 0f; var startX = 0; var startY = 0; var dragging = false
-        view.setOnTouchListener { _, e ->
-            when (e.action) {
-                MotionEvent.ACTION_DOWN -> {
-                    downX = e.rawX; downY = e.rawY; startX = lp.x; startY = lp.y; dragging = false
-                    wake()
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    if (abs(e.rawX - downX) > slop || abs(e.rawY - downY) > slop) dragging = true
-                    if (dragging) {
-                        if (docked) { docked = false; lp.width = dp(80); lp.height = dp(68) }
-                        lp.x = startX + (e.rawX - downX).toInt()
-                        lp.y = startY + (e.rawY - downY).toInt()
-                        wm.updateViewLayout(view, lp)
-                    }
-                }
-                MotionEvent.ACTION_UP -> {
-                    val screen = resources.displayMetrics.widthPixels
-                    if (dragging) {
-                        // Arrastou até a borda: esconde. Senão fica onde soltou.
-                        if (lp.x < -dp(10)) dock(true) else if (lp.x + lp.width > screen + dp(10)) dock(false)
-                    } else if (docked) {
-                        docked = false; lp.width = dp(80); lp.height = dp(68)
-                        lp.x = if (dockedLeft) dp(12) else screen - dp(92)
-                        wm.updateViewLayout(view, lp)
-                    } else openCard(listen = true)
-                }
-            }
-            true
-        }
-        bubble = view
-        wm.addView(view, lp)
+        wm.addView(draw, params(side.toInt(), side.toInt(), free or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE).apply { alpha = settings.restAlpha / 100f })
+        wm.addView(hand, params(bodySide.toInt(), bodySide.toInt(), free))
+        figure = draw; touch = hand
+        hidden = false
+        place()
+        refresh()
     }
 
-    private fun dock(left: Boolean) {
-        val view = bubble ?: return
-        val lp = view.layoutParams as WindowManager.LayoutParams
-        docked = true; dockedLeft = left
-        lp.width = dp(22); lp.height = dp(56)
-        lp.x = if (left) 0 else resources.displayMetrics.widthPixels - dp(22)
-        wm.updateViewLayout(view, lp)
+    private fun removeMascot() {
+        figure?.let(wm::removeView); touch?.let(wm::removeView)
+        figure = null; touch = null; showing = false
+    }
+
+    /** x, y são o canto do corpo; o desenho sobra em volta. */
+    private fun place() {
+        val f = figure ?: return
+        val t = touch ?: return
+        val fl = f.layoutParams as WindowManager.LayoutParams
+        val tl = t.layoutParams as WindowManager.LayoutParams
+        fl.width = side.toInt(); fl.height = side.toInt()
+        fl.x = (x - side * (1 - BODY) / 2).roundToInt(); fl.y = (y - side * TOP).roundToInt()
+        tl.width = bodySide.toInt(); tl.height = bodySide.toInt()
+        tl.x = x.roundToInt(); tl.y = y.roundToInt()
+        wm.updateViewLayout(f, fl); wm.updateViewLayout(t, tl)
+    }
+
+    private fun refresh() {
+        val visible = !hidden && panel == null
+        figure?.visibility = if (visible) View.VISIBLE else View.GONE
+        touch?.visibility = if (visible) View.VISIBLE else View.GONE
+        showing = visible && figure != null
+    }
+
+    /** Fica mais transparente quando não está fazendo nada. */
+    private suspend fun fade(mood: Mood) {
+        val quiet = mood == Mood.IDLE || mood == Mood.SLEEPING || mood == Mood.WATCHING
+        if (quiet) delay(1_500)
+        val lp = figure?.layoutParams as? WindowManager.LayoutParams ?: return
+        AnimationState(lp.alpha).animateTo(if (quiet) settings.restAlpha / 100f else 1f, spring(1f, 90f)) {
+            lp.alpha = value.coerceIn(0f, 1f)
+            figure?.let { wm.updateViewLayout(it, lp) }
+        }
+    }
+
+    private fun glideTo(toX: Float, toY: Float) {
+        glide?.cancel()
+        glide = scope.launch {
+            val fromX = x; val fromY = y
+            AnimationState(0f).animateTo(1f, spring(0.62f, 260f)) {
+                x = fromX + (toX - fromX) * value; y = fromY + (toY - fromY) * value
+                place()
+            }
+        }
+    }
+
+    private fun limitY(v: Float) = v.coerceIn(dp(30), bounds.height() - bodySide - dp(48))
+
+    /** Fica com meio corpo para fora, espiando. */
+    private fun tuck(left: Boolean) {
+        tucked = true
+        Core.gestures.reward(-1f)
+        Core.saveGestures()
+        glideTo(if (left) -bodySide * 0.55f else bounds.width() - bodySide * 0.45f, limitY(y))
+    }
+
+    private fun toEdge() {
+        tucked = false
+        val left = x + bodySide / 2 < bounds.width() / 2
+        glideTo(if (left) dp(8) else bounds.width() - bodySide - dp(8), limitY(y))
+    }
+
+    private fun tap() {
+        soul.wake()
+        mascot.body.touched()
+        if (tucked) toEdge() else openCard(listen = true)
+    }
+
+    private inner class Grab : View.OnTouchListener {
+        private val slop = ViewConfiguration.get(this@OverlayService).scaledTouchSlop
+        private var downX = 0f
+        private var downY = 0f
+        private var startX = 0f
+        private var startY = 0f
+        private var petted = false
+        private var speed: VelocityTracker? = null
+        private var hold: Job? = null
+
+        @SuppressLint("ClickableViewAccessibility")
+        override fun onTouch(v: View, e: MotionEvent): Boolean {
+            val body = mascot.body
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    glide?.cancel()
+                    downX = e.rawX; downY = e.rawY; startX = x; startY = y; petted = false
+                    speed = VelocityTracker.obtain()
+                    soul.wake(); body.touched()
+                    hold = scope.launch {
+                        delay(ViewConfiguration.getLongPressTimeout().toLong())
+                        petted = true
+                        body.pet(); Core.saveGestures()
+                        if (settings.haptics) v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    }
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!body.dragged && !petted && (abs(e.rawX - downX) > slop || abs(e.rawY - downY) > slop)) {
+                        hold?.cancel(); body.dragged = true; tucked = false
+                    }
+                    if (body.dragged) {
+                        x = startX + e.rawX - downX; y = startY + e.rawY - downY
+                        place()
+                        // Posição na tela, porque a janela anda junto com o dedo.
+                        speed?.let {
+                            val m = MotionEvent.obtain(e); m.setLocation(e.rawX, e.rawY); it.addMovement(m); m.recycle()
+                            it.computeCurrentVelocity(16)
+                            body.pullX = it.xVelocity / dp(1); body.pullY = it.yVelocity / dp(1)
+                        }
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    hold?.cancel()
+                    if (body.dragged) {
+                        body.dragged = false
+                        val center = x + bodySide / 2
+                        val fling = body.pullX * dp(1) * 8 // continua um pouco na direção do gesto
+                        when {
+                            center < bodySide * 0.35f -> tuck(true)
+                            center > bounds.width() - bodySide * 0.35f -> tuck(false)
+                            settings.snap -> edgeFor(center + fling)
+                            else -> glideTo(x, limitY(y))
+                        }
+                    } else if (!petted && e.actionMasked == MotionEvent.ACTION_UP) {
+                        if (settings.haptics) v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                        tap()
+                    }
+                    speed?.recycle(); speed = null
+                }
+            }
+            return true
+        }
+
+        private fun edgeFor(target: Float) =
+            glideTo(if (target < bounds.width() / 2) dp(8) else bounds.width() - bodySide - dp(8), limitY(y + mascot.body.pullY * dp(1) * 5))
     }
 
     fun toggleHidden() {
-        userHidden = if (panel != null) true else !userHidden
+        hidden = if (panel != null) true else !hidden
         if (panel != null) closeCard()
-        else bubble?.visibility = if (userHidden) View.GONE else View.VISIBLE
+        refresh()
     }
 
-    val hidden: Boolean get() = userHidden
-
-    private fun wake() {
-        main.removeCallbacks(sleep)
-        if (card.mood == Mood.SLEEPING) card.mood = Mood.IDLE
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (figure != null) if (tucked) tuck(x < 0) else toEdge()
     }
 
-    private fun settle() {
-        card.mood = Mood.IDLE
-        main.removeCallbacks(sleep)
-        main.postDelayed(sleep, 60_000)
-    }
-
-    // ---- card ----
+    // ---- balão de conversa ----
 
     private fun openCard(listen: Boolean) {
-        main.removeCallbacks(removePanel)
-        wake()
+        closing?.cancel(); closing = null
+        hidden = false
         if (panel == null) {
-            val content = ComposeView(this).apply {
-                setContent { Card(card, ::toggleMic, ::handle, ::closeCard, ::toggleHidden) }
-            }
-            val view = object : FrameLayout(this) {
-                override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-                    if (event.keyCode == KeyEvent.KEYCODE_BACK) {
-                        if (event.action == KeyEvent.ACTION_UP) closeCard()
-                        return true
-                    }
-                    return super.dispatchKeyEvent(event)
-                }
-            }
-            view.addView(content)
-            owner.attach(view)
-            val lp = params(
-                WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
-            )
+            val view = frame(::closeCard, compose {
+                Card(cardVisible, mascot, this, ::closeCard, onExpand = {
+                    closeCard()
+                    startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra(MainActivity.PLACE, Place.CHAT.name))
+                }, onAgent = {
+                    if (settings.agentAccepted) { settings.agentOn = !settings.agentOn; startNotification() }
+                    else { closeCard(); openApp(Place.AGENT).send() }
+                })
+            })
+            val lp = params(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL)
             lp.gravity = Gravity.BOTTOM
             @Suppress("DEPRECATION")
             lp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
             panel = view
             wm.addView(view, lp)
         }
-        userHidden = false
-        bubble?.visibility = View.GONE
-        card.visible.targetState = true
-        if (listen) startListening()
+        refresh()
+        cardVisible.targetState = true
+        if (listen && !Core.talk.busy) Voice.listen { Core.talk.send(it, this) }
     }
 
     private fun closeCard() {
-        if (panel == null) return
-        turn++
-        stopListening()
-        card.visible.targetState = false
-        main.removeCallbacks(removePanel)
-        main.postDelayed(removePanel, 450)
-    }
-
-    // ---- voz ----
-
-    private fun toggleMic() { if (card.listening) recognizer?.stopListening() else startListening() }
-
-    private fun startListening() {
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED ||
-            !SpeechRecognizer.isRecognitionAvailable(this)
-        ) {
-            card.reply = "sem microfone por aqui. dá pra escrever."
-            return
-        }
-        stopListening()
-        turn++
-        card.said = ""; card.reply = ""
-        card.listening = true
-        card.mood = Mood.LISTENING
-        val r = SpeechRecognizer.createSpeechRecognizer(this)
-        recognizer = r
-        r.setRecognitionListener(object : RecognitionListener {
-            override fun onRmsChanged(rmsdB: Float) { card.level = ((rmsdB + 2) / 12).coerceIn(0f, 1f) }
-            override fun onPartialResults(b: Bundle) { b.best()?.let { card.said = it } }
-            override fun onResults(b: Bundle) {
-                val text = b.best()
-                stopListening()
-                if (text.isNullOrBlank()) confused("não ouvi nada.") else handle(text)
-            }
-            override fun onError(error: Int) {
-                stopListening()
-                confused(if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
-                    "não entendi. toca no mic de novo." else "o microfone falhou (erro $error).")
-            }
-            override fun onReadyForSpeech(params: Bundle?) {}
-            override fun onBeginningOfSpeech() {}
-            override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() {}
-            override fun onEvent(eventType: Int, params: Bundle?) {}
-        })
-        r.startListening(
-            Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-                .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "pt-BR")
-                .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true),
-        )
-    }
-
-    private fun Bundle.best() = getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-
-    private fun stopListening() {
-        recognizer?.destroy()
-        recognizer = null
-        card.listening = false
-        card.level = 0f
-        if (card.mood == Mood.LISTENING) card.mood = Mood.IDLE
-    }
-
-    private fun confused(message: String) { card.mood = Mood.CONFUSED; card.reply = message }
-
-    // ---- ações ----
-
-    private fun handle(text: String) {
-        stopListening()
-        val mine = ++turn
-        card.said = text
-        card.reply = ""
-        when (val command = parseCommand(text)) {
-            is Command.SaveNote -> save(Saved(System.currentTimeMillis(), command.note, "", "", null))
-            is Command.SaveScreen -> withScreen(mine, picture = true) { screen, image ->
-                save(Saved(System.currentTimeMillis(), command.said, screen.text, screen.app, image))
-            }
-            is Command.LookScreen -> withScreen(mine, picture = false) { screen, _ -> think(mine, command.question, screen.text) }
-            is Command.Ask -> {
-                val result = solve(command.question)
-                if (result != null) { card.mood = Mood.HAPPY; card.reply = result }
-                else think(mine, command.question, null)
-            }
+        if (panel == null || closing != null) return
+        Voice.cancel()
+        cardVisible.targetState = false
+        closing = scope.launch {
+            delay(320)
+            panel?.let(wm::removeView)
+            panel = null; closing = null
+            refresh()
         }
     }
 
-    private fun save(item: Saved) {
-        runCatching { store.add(item) }
-            .onSuccess { card.mood = Mood.HAPPY; card.reply = if (item.app.isEmpty()) "anotado!" else "salvei!" }
-            .onFailure { confused("não consegui salvar: ${it.message}") }
+    override suspend fun <T> away(block: suspend () -> T): T {
+        val card = panel ?: return block()
+        card.visibility = View.GONE
+        try { delay(350); return block() } finally { card.visibility = View.VISIBLE }
     }
 
-    /** Esconde o card, lê a tela do app de trás e volta. */
-    private fun withScreen(mine: Int, picture: Boolean, then: (Screen, String?) -> Unit) {
-        val service = ScreenService.instance ?: return confused("liga o \"ler a tela\" no app do Claudinho.")
-        panel?.visibility = View.GONE
-        fun back() { panel?.visibility = View.VISIBLE }
-        main.postDelayed({
-            if (mine != turn) return@postDelayed back()
-            val screen = service.read()
-            when {
-                screen == null -> { back(); confused("não achei nada na tela.") }
-                screen.sensitive -> { back(); confused("esse app é sensível, não olho.") }
-                !picture -> { back(); then(screen, null) }
-                else -> service.screenshot { path -> back(); then(screen, path) }
-            }
-        }, 350)
+    // ---- balãozinho ----
+
+    private fun showSpeech(speech: Speech?) {
+        bubble?.let(wm::removeView)
+        bubble = null
+        if (speech == null) return
+        if (speech is Speech.Tip && (figure == null || hidden)) return notifyTip(speech.text)
+        if (speech is Speech.Doing) closeCard() // sai da frente para o agente trabalhar
+        val view = frame(null, compose { SpeechBubble(speech) { tip ->
+            if (!tip.known) Core.chats.add(Core.chats.current, Msg(false, tip.text))
+            soul.speech = null
+            openCard(listen = false)
+        } })
+        val lp = params(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+        if (figure == null || hidden) { lp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL; lp.y = dp(24).toInt() }
+        else {
+            val left = x + bodySide / 2 < bounds.width() / 2
+            val above = y > bounds.height() * 0.3f
+            lp.gravity = (if (above) Gravity.BOTTOM else Gravity.TOP) or (if (left) Gravity.LEFT else Gravity.RIGHT)
+            lp.x = dp(4).toInt()
+            lp.y = (if (above) bounds.height() - y - systemBottom() + dp(4) else y + bodySide).toInt()
+        }
+        bubble = view
+        wm.addView(view, lp)
     }
 
-    private fun think(mine: Int, question: String, screen: String?) {
-        card.mood = Mood.THINKING
-        val token = store.token
-        Thread {
-            val answer = Brain.ask(token, question, store.relevant(question), screen)
-            main.post {
-                if (mine != turn) return@post
-                card.mood = Mood.IDLE
-                card.reply = answer
-            }
-        }.start()
-    }
+    private fun systemBottom() = wm.currentWindowMetrics.windowInsets.getInsets(android.view.WindowInsets.Type.navigationBars()).bottom
 
     override fun onDestroy() {
         instance = null
-        main.removeCallbacksAndMessages(null)
-        recognizer?.destroy()
-        panel?.let { wm.removeView(it) }
-        bubble?.let { wm.removeView(it) }
-        panel = null; bubble = null
+        scope.cancel()
+        Voice.cancel()
+        listOfNotNull(panel, bubble, figure, touch).forEach { runCatching { wm.removeView(it) } }
+        panel = null; bubble = null; figure = null; touch = null
         owner.destroy()
         super.onDestroy()
     }
 
+    /** Religa depois que o celular reinicia, se a pessoa pediu. */
+    class Boot : BroadcastReceiver() {
+        override fun onReceive(context: AndroidContext, intent: Intent) {
+            if (intent.action == Intent.ACTION_BOOT_COMPLETED && Core.settings.boot) sync(context)
+        }
+    }
+
     companion object {
         private const val STOP = "stop"
+        private const val SHOW = "show"
+        /** Parte do desenho ocupada pelo corpo, e onde ela começa. */
+        private const val BODY = 0.56f
+        private const val TOP = 0.26f
         @Volatile var instance: OverlayService? = null
+
+        /** Deixa o serviço de acordo com os ajustes. */
+        fun sync(context: AndroidContext) {
+            val intent = Intent(context, OverlayService::class.java)
+            if ((Core.settings.mascotOn || Core.settings.agentOn) && SystemSettings.canDrawOverlays(context)) {
+                runCatching { context.startForegroundService(intent) }
+            } else context.stopService(intent)
+        }
+
+        /** Mostra o mascote de novo, se estava escondido. */
+        fun show(context: AndroidContext) {
+            Core.settings.mascotOn = true
+            runCatching { context.startForegroundService(Intent(context, OverlayService::class.java).setAction(SHOW)) }
+        }
     }
 }

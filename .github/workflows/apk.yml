@@ -12,8 +12,16 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: '8.11.1' }
       - name: Testes e APK
-        run: gradle --no-daemon testDebugUnitTest assembleDebug
+        run: |
+          python3 -m unittest discover -s server
+          gradle --no-daemon testDebugUnitTest assembleRelease
       - uses: actions/upload-artifact@v4
         with:
           name: claudinho-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: app/build/outputs/apk/release/app-release.apk
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: telas
+          path: app/build/previews
+          if-no-files-found: ignore

@@ -1,136 +1,102 @@
 package dev.rafael.claudinho
 
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.MutableTransitionState
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.expandVertically
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.scaleIn
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-/** Estado que o serviço altera e o card desenha. */
-class CardState {
-    var mood by mutableStateOf(Mood.IDLE)
-    var listening by mutableStateOf(false)
-    var level by mutableFloatStateOf(0f)
-    var said by mutableStateOf("")
-    var reply by mutableStateOf("")
-    val visible = MutableTransitionState(false)
-}
-
-private val Ink = Color(0xFF0B0B0B)
-private val Dim = Color(0xFFA8A8A8)
-private val mono = TextStyle(fontFamily = FontFamily.Monospace, color = Color.White, fontSize = 15.sp)
-
+/** Balão de conversa que sobe por cima dos outros apps. */
 @Composable
-fun Card(state: CardState, onMic: () -> Unit, onSend: (String) -> Unit, onClose: () -> Unit, onHide: () -> Unit) {
-    val soft = spring<androidx.compose.ui.unit.IntOffset>(Spring.DampingRatioLowBouncy, Spring.StiffnessMediumLow)
+fun Card(visible: MutableTransitionState<Boolean>, mascot: MascotState, host: Host, onClose: () -> Unit, onExpand: () -> Unit, onAgent: () -> Unit) {
+    val t = LocalTones.current
     AnimatedVisibility(
-        visibleState = state.visible,
-        enter = slideInVertically(soft) { it } + fadeIn(),
-        exit = slideOutVertically { it } + fadeOut(),
+        visible,
+        enter = slideInVertically(spring(0.78f, 380f, IntOffset(1, 1))) { it } + fadeIn(),
+        exit = slideOutVertically(tween(260)) { it } + fadeOut(tween(220)),
     ) {
+        val shape = RoundedCornerShape(30.dp)
         Column(
-            Modifier.fillMaxWidth().padding(10.dp)
-                .background(Ink, RoundedCornerShape(24.dp))
-                .border(1.dp, Color(0xFF333333), RoundedCornerShape(24.dp))
-                .animateContentSize(spring(Spring.DampingRatioLowBouncy, Spring.StiffnessMediumLow))
-                .padding(18.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            Modifier.fillMaxWidth().padding(10.dp).shadow(10.dp, shape).background(t.paper, shape).border(1.dp, t.line, shape)
+                .animateContentSize(spring(0.85f, 420f)).padding(12.dp),
+            Arrangement.spacedBy(10.dp),
         ) {
-            Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
-                Link("esconder", onHide)
-                Link("fechar", onClose)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Mascot(mascot, Core.soul.mood, Core.settings.look, Modifier.size(84.dp))
+                Column(Modifier.weight(1f).padding(start = 4.dp)) {
+                    Text("Claudinho", style = Body15.copy(fontFamily = Serif, fontSize = 20.sp))
+                    Text(Core.soul.mood.label, style = Small, color = t.dim)
+                }
+                RoundButton(Icons.Expand, "Abrir o app", onExpand, tint = t.dim)
+                RoundButton(Icons.Hide, "Fechar", onClose, tint = t.dim)
             }
-            // O card cresce quando o microfone abre.
-            val w by animateDpAsState(if (state.listening) 144.dp else 80.dp, spring(Spring.DampingRatioMediumBouncy), label = "w")
-            Face(state.mood, Modifier.size(w, w * 0.75f))
-            AnimatedContent(state.said, transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "said") {
-                if (it.isNotEmpty()) Text("> $it", style = mono.copy(color = Dim))
-            }
-            AnimatedVisibility(state.listening, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Wave(state.level)
-                    Text("> ouvindo_", style = mono.copy(color = Dim, fontSize = 12.sp))
+            val last = Core.chats.current.messages.takeLast(2)
+            if (last.isNotEmpty()) {
+                val scroll = rememberScrollState()
+                val size = last.last().text.length
+                LaunchedEffect(size) { scroll.animateScrollTo(scroll.maxValue) }
+                Column(Modifier.heightIn(max = 260.dp).verticalScroll(scroll).padding(horizontal = 6.dp), Arrangement.spacedBy(12.dp)) {
+                    last.forEach { key(it) { Message(it) } }
                 }
             }
-            if (state.reply.isNotEmpty()) {
-                Column(Modifier.heightIn(max = 220.dp).verticalScroll(rememberScrollState())) {
-                    Text(state.reply, style = mono)
+            Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
+                Chip("Agente", onAgent, on = Core.settings.agentOn, icon = Icons.Eye)
+                Chip("Olhar a tela", { Core.talk.send("olha minha tela e me ajuda", host) }, icon = Icons.Search)
+                Chip("Salvar a tela", { Core.talk.send("salva esse aqui", host) }, icon = Icons.Bookmark)
+                Chip("Nova conversa", { Core.talk.stop(); Core.chats.fresh() }, icon = Icons.New)
+            }
+            Composer(host)
+        }
+    }
+}
+
+/** Balãozinho ao lado do mascote: dica, passo do agente ou pedido de permissão. */
+@Composable
+fun SpeechBubble(speech: Speech, onOpen: (Speech.Tip) -> Unit) {
+    val t = LocalTones.current
+    val shown = remember { MutableTransitionState(false) }.apply { targetState = true }
+    AnimatedVisibility(shown, enter = scaleIn(spring(0.62f, 480f), 0.6f, TransformOrigin(0.5f, 1f)) + fadeIn(), exit = fadeOut()) {
+        val shape = RoundedCornerShape(22.dp)
+        Column(
+            Modifier.padding(8.dp).widthIn(max = 280.dp).shadow(6.dp, shape).background(t.paper, shape).border(1.dp, t.line, shape)
+                .animateContentSize(spring(0.8f, 500f)).padding(14.dp),
+            Arrangement.spacedBy(10.dp),
+        ) {
+            when (speech) {
+                is Speech.Tip -> Row(Modifier.press({ onOpen(speech) }, label = "Conversar sobre isso")) { Text(speech.text, style = Body15) }
+                is Speech.Doing -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(speech.text, style = Small, modifier = Modifier.weight(1f, false))
+                    Chip("Parar", { Core.talk.stop() }, icon = Icons.Stop)
+                }
+                is Speech.Confirm -> {
+                    Text(speech.text, style = Body15)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        BigButton("Pode", { speech.answer.complete(true) })
+                        BigButton("Não", { speech.answer.complete(false) }, main = false)
+                    }
                 }
             }
-            Input(onSend, onMic, state.listening)
-        }
-    }
-}
-
-@Composable
-private fun Link(label: String, onClick: () -> Unit) {
-    Box(Modifier.height(44.dp).clickable(onClick = onClick), contentAlignment = Alignment.Center) {
-        Text("[$label]", style = mono.copy(color = Dim, fontSize = 12.sp))
-    }
-}
-
-@Composable
-private fun Wave(level: Float) {
-    Row(Modifier.height(44.dp), Arrangement.spacedBy(5.dp), Alignment.CenterVertically) {
-        val shape = listOf(0.3f, 0.6f, 1f, 0.5f, 0.9f, 0.7f, 1f, 0.5f, 0.3f)
-        shape.forEach { k ->
-            val h by animateDpAsState((6 + 36 * k * level).dp, spring(stiffness = Spring.StiffnessMedium), label = "bar")
-            Box(Modifier.width(7.dp).height(h).background(Color.White))
-        }
-    }
-}
-
-@Composable
-private fun Input(onSend: (String) -> Unit, onMic: () -> Unit, listening: Boolean) {
-    var text by remember { mutableStateOf("") }
-    fun send() { if (text.isNotBlank()) { onSend(text.trim()); text = "" } }
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Box(Modifier.weight(1f).border(1.dp, Color(0xFF444444), RoundedCornerShape(10.dp)).padding(12.dp)) {
-            if (text.isEmpty()) Text("escreve aqui…", style = mono.copy(color = Dim))
-            BasicTextField(
-                text, { text = it }, Modifier.fillMaxWidth(), textStyle = mono,
-                cursorBrush = SolidColor(Color.White), singleLine = true,
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                keyboardActions = KeyboardActions(onSend = { send() }),
-            )
-        }
-        Box(
-            Modifier.size(48.dp).background(Color.White, RoundedCornerShape(12.dp))
-                .clickable { if (text.isBlank()) onMic() else send() },
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(if (listening) "■" else if (text.isBlank()) "mic" else "ok", style = mono.copy(color = Color.Black))
         }
     }
 }

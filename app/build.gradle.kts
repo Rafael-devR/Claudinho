@@ -11,8 +11,8 @@ android {
         applicationId = "dev.rafael.claudinho"
         minSdk = 30
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "2.0"
     }
     // Chave de debug fixa: assim um APK novo instala por cima do antigo.
     signingConfigs {
@@ -23,6 +23,16 @@ android {
             keyPassword = "android"
         }
     }
+    buildTypes {
+        // O APK de uso é otimizado: o Compose só fica fluido assim. Mesma chave, para instalar por cima.
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+            signingConfig = signingConfigs.getByName("debug")
+        }
+    }
+    testOptions { unitTests.isIncludeAndroidResources = true }
     buildFeatures { compose = true }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -43,4 +53,8 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.savedstate:savedstate-ktx:1.2.1")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation(bom)
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }

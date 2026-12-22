@@ -1,3 +1,3 @@
 <resources>
-    <string name="a11y_desc">Permite que o Claudinho leia o texto e tire um print da tela, somente quando você pede para salvar ou olhar. Campos de senha e apps de banco são ignorados.</string>
+    <string name="a11y_desc">Permite que o Claudinho leia o texto e tire um print da tela quando você pede ou, se você ligar o agente, sempre que a tela mudar. Com “Pode tocar na tela” ligado, ele também toca e escreve por você. O que ele lê vai para o Claude pela sua conta. Campos de senha e apps de banco conhecidos são ignorados.</string>
 </resources>

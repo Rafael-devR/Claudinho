@@ -1,39 +1,94 @@
 package dev.rafael.claudinho
 
+import android.os.Handler
+import android.os.Looper
+import android.util.Base64
+import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.util.concurrent.Executors
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
-/** Fala com o servidor no Termux (127.0.0.1), que chama o Claude Code. Rode fora da thread principal. */
-object Brain {
-    fun ask(token: String, question: String, memories: List<Saved>, screen: String?): String {
-        val date = SimpleDateFormat("dd/MM HH:mm", Locale.ROOT)
-        val notes = JSONArray()
-        memories.forEach {
-            notes.put("${date.format(Date(it.time))} | ${it.said} | ${it.screenText.take(400)}")
+/** Falha já escrita para a pessoa ler. */
+class BrainError(message: String, val code: Int = 0) : Exception(message)
+
+class Request(
+    val question: String = "", val notes: List<String> = emptyList(), val history: List<String> = emptyList(),
+    val recent: List<String> = emptyList(), val screen: String = "", val image: ByteArray? = null, val short: Boolean = false,
+) {
+    fun json(): String = JSONObject().put("question", question).put("notes", JSONArray(notes)).put("history", JSONArray(history))
+        .put("recent", JSONArray(recent)).put("screen", screen).put("short", short)
+        .apply { image?.let { put("image", Base64.encodeToString(it, Base64.NO_WRAP)) } }.toString()
+}
+
+/** Fala com o servidor no próprio celular (127.0.0.1), que chama o Claude Code. Cancelar a corrotina corta o pedido. */
+class Brain(private val token: () -> String, private val base: String = "http://127.0.0.1:8765") {
+    private val pool = Executors.newCachedThreadPool()
+    private val main = Handler(Looper.getMainLooper())
+
+    suspend fun health(): JSONObject = json("/health", null, 5_000)
+    suspend fun look(r: Request): JSONObject = json("/look", r, 75_000)
+    suspend fun step(r: Request): JSONObject = json("/step", r, 75_000)
+    suspend fun events(since: Int): JSONObject = json("/events?since=$since", null, 35_000)
+
+    /** Conversa: [onText] recebe os pedaços na thread principal; devolve o texto completo. */
+    suspend fun chat(r: Request, onText: (String) -> Unit): String = call("/chat", r, 30_000) { c ->
+        var full: String? = null
+        c.inputStream.bufferedReader().useLines { lines ->
+            for (line in lines) {
+                val o = JSONObject(line)
+                when (o.optString("type")) {
+                    "text" -> o.getString("value").let { piece -> main.post { onText(piece) } }
+                    "error" -> throw BrainError(o.optString("value").ifEmpty { "não consegui pensar" })
+                    "done" -> full = o.getString("value")
+                }
+            }
         }
-        val body = JSONObject().put("question", question).put("notes", notes).put("screen", screen ?: "")
-        return try {
-            val c = URL("http://127.0.0.1:8765/ask").openConnection() as HttpURLConnection
-            c.connectTimeout = 3_000
-            c.readTimeout = 100_000
-            c.requestMethod = "POST"
-            c.doOutput = true
-            c.setRequestProperty("Authorization", "Bearer $token")
-            c.setRequestProperty("Content-Type", "application/json")
-            c.outputStream.use { it.write(body.toString().toByteArray()) }
-            val ok = c.responseCode == 200
-            val text = (if (ok) c.inputStream else c.errorStream)?.bufferedReader()?.readText().orEmpty()
-            val json = JSONObject(text)
-            if (ok) json.getString("answer") else "erro: " + json.optString("error", "${c.responseCode}")
-        } catch (e: java.net.ConnectException) {
-            "meu cérebro tá desligado. abre o Termux e roda o servidor."
-        } catch (e: Exception) {
-            "não consegui pensar: ${e.message}"
-        }
+        full ?: throw BrainError("a resposta foi cortada no meio")
     }
+
+    private suspend fun json(path: String, r: Request?, timeout: Int) =
+        call(path, r, timeout) { JSONObject(it.inputStream.bufferedReader().readText()) }
+
+    private suspend fun <T> call(path: String, r: Request?, timeout: Int, read: (HttpURLConnection) -> T): T =
+        suspendCancellableCoroutine { cont ->
+            val c = URL(base + path).openConnection() as HttpURLConnection
+            cont.invokeOnCancellation { pool.execute { c.disconnect() } }
+            pool.execute {
+                val result = runCatching {
+                    c.connectTimeout = 3_000
+                    c.readTimeout = timeout
+                    c.setRequestProperty("Authorization", "Bearer ${token()}")
+                    if (r != null) {
+                        val body = r.json().toByteArray()
+                        c.requestMethod = "POST"
+                        c.doOutput = true
+                        c.setFixedLengthStreamingMode(body.size)
+                        c.setRequestProperty("Content-Type", "application/json")
+                        c.outputStream.use { it.write(body) }
+                    }
+                    if (c.responseCode != 200) {
+                        val said = runCatching { JSONObject(c.errorStream.bufferedReader().readText()).getString("error") }.getOrNull()
+                        throw BrainError(when (c.responseCode) {
+                            401 -> "O código não bate. Rode de novo no Termux: python claudinho_server.py codigo"
+                            400, 404 -> "O servidor no Termux é antigo. Atualize a pasta server/ e rode de novo."
+                            else -> said ?: "erro ${c.responseCode}"
+                        }, c.responseCode)
+                    }
+                    read(c)
+                }.recoverCatching { e ->
+                    throw when (e) {
+                        is BrainError -> e
+                        is java.net.ConnectException -> BrainError("Meu cérebro está desligado. Abra o Termux e rode o servidor.", -1)
+                        is java.net.SocketTimeoutException -> BrainError("Demorou demais para responder.")
+                        else -> BrainError("Não consegui pensar: ${e.message}")
+                    }
+                }
+                c.disconnect()
+                if (cont.isActive) result.fold({ cont.resume(it) }, { cont.resumeWithException(it) })
+            }
+        }
 }

@@ -1,0 +1,7 @@
+<resources>
+    <color name="paper">#FAF9F5</color>
+    <color name="icon">#F4EBDD</color>
+    <style name="Claudinho" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/paper</item>
+    </style>
+</resources>

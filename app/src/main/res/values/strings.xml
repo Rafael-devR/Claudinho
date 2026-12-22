@@ -1,0 +1,3 @@
+<resources>
+    <string name="a11y_desc">Permite que o Claudinho leia o texto e tire um print da tela, somente quando você pede para salvar ou olhar. Campos de senha e apps de banco são ignorados.</string>
+</resources>

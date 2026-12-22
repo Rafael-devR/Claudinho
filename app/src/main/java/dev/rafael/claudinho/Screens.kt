@@ -2,7 +2,6 @@ package dev.rafael.claudinho
 
 import android.graphics.BitmapFactory
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -197,7 +196,7 @@ private fun SavedRow(item: Saved, onDelete: () -> Unit) {
             item.image?.let { BitmapFactory.decodeFile(it, BitmapFactory.Options().apply { inSampleSize = if (open) 2 else 6 })?.asImageBitmap() }
         }
     }
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(t.surface).press({ open = !open; confirm = false }, label = if (open) "Fechar" else "Ver").animateContentSize().padding(14.dp), Arrangement.spacedBy(10.dp)) {
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(t.surface).press({ open = !open; confirm = false }, label = if (open) "Fechar" else "Ver").padding(14.dp), Arrangement.spacedBy(10.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
             picture?.takeIf { !open }?.let { Image(it, null, Modifier.size(52.dp).clip(RoundedCornerShape(12.dp)), contentScale = ContentScale.Crop) }
             Column(Modifier.weight(1f)) {

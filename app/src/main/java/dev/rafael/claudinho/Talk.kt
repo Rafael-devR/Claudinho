@@ -18,8 +18,8 @@ interface Host { suspend fun <T> away(block: suspend () -> T): T }
 class Talk {
     private val soul get() = Core.soul
     private var job by mutableStateOf<Job?>(null)
-    /** Pedido do agente que ficou esperando uma resposta sua. */
-    private var waiting: String? = null
+    /** Pedido do agente que ficou esperando uma resposta sua, e em qual conversa. */
+    private var waiting: Pair<Chat, String>? = null
     val busy get() = job != null
 
     /** Com [act], o pedido vai para o agente executar no celular. */
@@ -52,7 +52,7 @@ class Talk {
     fun stop() { job?.cancel(); Voice.hush() }
 
     private suspend fun run(chat: Chat, text: String, history: List<String>, host: Host?, act: Boolean) {
-        val pending = waiting
+        val pending = waiting?.takeIf { it.first === chat }?.second
         waiting = null
         if (pending != null) return perform(chat, "$pending\nResposta da pessoa: $text")
         if (act) return perform(chat, text)
@@ -112,7 +112,7 @@ class Talk {
     private suspend fun perform(chat: Chat, task: String) {
         when (val r = Core.agent.act(task)) {
             is Agent.Result.Done -> reply(chat, r.text, Mood.HAPPY)
-            is Agent.Result.Question -> { waiting = "$task\nVocê perguntou: ${r.text}"; reply(chat, r.text, Mood.CALLING) }
+            is Agent.Result.Question -> { waiting = chat to "$task\nVocê perguntou: ${r.text}"; reply(chat, r.text, Mood.CALLING) }
             is Agent.Result.Failed -> fail(chat, r.text)
         }
         // O balão saiu da frente durante a tarefa; o resultado aparece ao lado do mascote.

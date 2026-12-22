@@ -2,7 +2,6 @@ package dev.rafael.claudinho
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
@@ -165,13 +164,16 @@ fun Composer(host: Host?, modifier: Modifier = Modifier) {
     fun send(s: String) { talk.send(s, host, act); text = "" }
     Column(
         modifier.fillMaxWidth().border(1.dp, t.line, RoundedCornerShape(26.dp)).background(t.surface, RoundedCornerShape(26.dp))
-            .animateContentSize(spring(0.85f, 500f)).padding(start = 8.dp, end = 6.dp, top = 12.dp, bottom = 4.dp),
+            .padding(start = 8.dp, end = 6.dp, top = 12.dp, bottom = 4.dp),
     ) {
         if (Voice.problem.isNotEmpty()) Text(Voice.problem, style = Small, color = t.error, modifier = Modifier.padding(horizontal = 10.dp))
-        if (soul.listening) {
-            Wave()
-            Text(Voice.heard.ifEmpty { "Ouvindo…" }, style = Body15, color = t.dim, modifier = Modifier.padding(horizontal = 10.dp))
-        } else {
+        AnimatedVisibility(soul.listening, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+            Column {
+                Wave()
+                Text(Voice.heard.ifEmpty { "Ouvindo…" }, style = Body15, color = t.dim, modifier = Modifier.padding(horizontal = 10.dp))
+            }
+        }
+        if (!soul.listening) {
             val hint = if (act) "O que eu faço no celular?" else "Converse com o Claudinho"
             BasicTextField(
                 text, { text = it }, Modifier.fillMaxWidth().padding(horizontal = 10.dp).semantics { contentDescription = hint },

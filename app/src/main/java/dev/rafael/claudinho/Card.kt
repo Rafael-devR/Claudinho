@@ -1,7 +1,6 @@
 package dev.rafael.claudinho
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -39,7 +38,7 @@ fun Card(visible: MutableTransitionState<Boolean>, mascot: MascotState, host: Ho
         val shape = RoundedCornerShape(30.dp)
         Column(
             Modifier.fillMaxWidth().padding(10.dp).shadow(10.dp, shape).background(t.paper, shape).border(1.dp, t.line, shape)
-                .animateContentSize(spring(0.85f, 420f)).padding(12.dp),
+                .padding(12.dp),
             Arrangement.spacedBy(10.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -80,7 +79,7 @@ fun SpeechBubble(speech: Speech, onOpen: (Speech.Tip) -> Unit) {
         val shape = RoundedCornerShape(22.dp)
         Column(
             Modifier.padding(8.dp).widthIn(max = 280.dp).shadow(6.dp, shape).background(t.paper, shape).border(1.dp, t.line, shape)
-                .animateContentSize(spring(0.8f, 500f)).padding(14.dp),
+                .padding(14.dp),
             Arrangement.spacedBy(10.dp),
         ) {
             when (speech) {

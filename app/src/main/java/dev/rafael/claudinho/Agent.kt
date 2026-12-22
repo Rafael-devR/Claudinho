@@ -117,6 +117,8 @@ class Agent {
     suspend fun act(task: String): Result {
         if (!settings.agentActs) return Result.Failed("Para eu mexer no celular, ligue “Pode tocar na tela” em Agente.")
         val service = ScreenService.instance ?: return Result.Failed("Ligue o “ler a tela” em Conexão, no app do Claudinho.")
+        // Os passos, o Parar e as confirmações aparecem no balãozinho, que é do serviço.
+        if (OverlayService.instance == null) return Result.Failed("Ligue o mascote ou o agente primeiro, para você acompanhar o que eu faço.")
         val done = mutableListOf<String>()
         soul.acting = true
         soul.speech = Speech.Doing("Começando…")

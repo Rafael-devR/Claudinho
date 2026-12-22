@@ -23,7 +23,8 @@ class Screen(val app: String, val text: String, val sensitive: Boolean, val elem
 /** Só lê a tela quando você pede ou enquanto o agente está ligado. */
 class ScreenService : AccessibilityService() {
     override fun onServiceConnected() { instance = this }
-    override fun onDestroy() { instance = null; super.onDestroy() }
+    // Ao reconectar, a instância nova pode chegar antes de a antiga ir embora.
+    override fun onDestroy() { if (instance === this) instance = null; super.onDestroy() }
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
     override fun onInterrupt() {}
 
